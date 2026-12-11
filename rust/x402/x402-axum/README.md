@@ -11,7 +11,7 @@ Published as `okxweb3-app-x402-axum`; `use` path is `x402_axum::*`.
 
 ```toml
 [dependencies]
-okxweb3-app-x402-axum = "0.4"
+okxweb3-app-x402-axum = "0.4.1"
 ```
 
 ```rust
@@ -24,6 +24,14 @@ to depend on them directly unless you're extending the protocol.
 When upgrading to 0.4, update any direct x402 core and evm dependencies to 0.4
 as well. Custom subscription stores must follow the
 [subscription cache migration notes](../x402-core/README.md#subscription-cache-compatibility).
+
+## Upgrading to 0.4.1
+
+Update `okxweb3-app-x402-axum` and any direct `okxweb3-app-x402-core`
+dependency to at least 0.4.1, then refresh the application lockfile. EVM 0.4
+remains compatible. Public API signatures and minimum Rust versions are unchanged.
+Applications with custom payment resolvers or subscription flows should validate
+those integrations before rollout.
 
 ## Quickstart
 

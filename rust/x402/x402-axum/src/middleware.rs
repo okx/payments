@@ -281,7 +281,14 @@ where
             // 3a. Subscription subsequent-access: an `APP-Access` proof bypasses
             // the payment flow — verify it, confirm the sub is active, then serve.
             if let Some(support) = &state.subscription {
-                if let Some(app_access) = adapter::extract_app_access_header(&req) {
+                // A change retry may retain APP-Access from the quote request.
+                // Its explicit payment must be processed, not turned into yet
+                // another change quote. Other resource access keeps its policy.
+                let app_access = adapter::extract_app_access_header(&req).filter(|_| {
+                    route_config.operation != Some(SubscriptionOperation::Change)
+                        || payment_header.is_none()
+                });
+                if let Some(app_access) = app_access {
                     let context = x402_core::http::RequestContext {
                         method: method.clone(),
                         path: path.clone(),
@@ -456,9 +463,49 @@ where
                 }
             };
 
-            // 5. Find matching payment requirements
+            // Rebuild the current server offer, including dynamic pricing, just
+            // as for an unpaid request. Buyer-echoed terms are never authoritative.
+            let request_context = x402_core::http::RequestContext {
+                method: method.clone(),
+                path: path.clone(),
+                headers: headers_map.unwrap_or_default(),
+            };
+            let mut offer = match build_payment_required(
+                &state.server,
+                &route_config,
+                &uri_string,
+                &request_context,
+                &state.resolver,
+            )
+            .await
+            {
+                Some(offer) => offer,
+                None => {
+                    return Ok(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to build payment requirements",
+                    ));
+                }
+            };
+
+            // Match the downgrade quote emitted by build_change_accepts: no
+            // initial charge is advertised for a period-end change. All other
+            // server terms stay authoritative; the facilitator validates the
+            // signed transition before the handler runs.
+            if state.subscription.is_some()
+                && crate::subscription::is_period_end_change(&payment_payload)
+            {
+                for option in &mut offer.accepts {
+                    if crate::subscription::is_subscription_scheme(&option.scheme) {
+                        option.extra.remove("initialCharge");
+                    }
+                }
+            }
+
+            // 5. Select canonical server requirements, permitting additive
+            // buyer metadata (e.g. a deferred session certificate) in the payload.
             let accepted = &payment_payload.accepted;
-            let payment_requirements = match find_matching_requirements(&route_config, accepted) {
+            let payment_requirements = match find_matching_requirements(&offer.accepts, accepted) {
                 Some(req) => req,
                 None => {
                     return Ok(error_response(
@@ -490,8 +537,7 @@ where
                     // then settle (facilitator create/change by terms.changeFromSubId).
                     let verified = match crate::subscription::verify_subscription(
                         &payment_payload,
-                        &route_config.accepts,
-                        &payment_requirements.asset,
+                        &payment_requirements,
                     ) {
                         Ok(v) => v,
                         Err(reason) => {
@@ -955,18 +1001,24 @@ fn find_route_config<'a>(
 /// scheme-specific fields (e.g., sessionCert for deferred scheme) beyond
 /// what the server declares.
 fn find_matching_requirements(
-    route_config: &RoutePaymentConfig,
+    available: &[x402_core::types::PaymentRequirements],
     accepted: &x402_core::types::PaymentRequirements,
 ) -> Option<x402_core::types::PaymentRequirements> {
-    for accept in &route_config.accepts {
-        if accept.scheme == accepted.scheme && accept.network == accepted.network {
-            // Superset match: buyer's accepted is valid as long as scheme/network match.
-            // Buyer's accepted.extra may contain additional fields (e.g., sessionCert)
-            // that the server doesn't declare — this is expected for deferred scheme.
-            return Some(accepted.clone());
-        }
-    }
-    None
+    available
+        .iter()
+        .find(|offered| {
+            offered.scheme == accepted.scheme
+                && offered.network == accepted.network
+                && offered.amount == accepted.amount
+                && offered.asset.eq_ignore_ascii_case(&accepted.asset)
+                && offered.pay_to.eq_ignore_ascii_case(&accepted.pay_to)
+                && offered.max_timeout_seconds == accepted.max_timeout_seconds
+                && offered
+                    .extra
+                    .iter()
+                    .all(|(key, value)| accepted.extra.get(key) == Some(value))
+        })
+        .cloned()
 }
 
 /// Resolve the current request's payment fields before authorizing subscription access.

@@ -22,7 +22,7 @@ Requires Rust 1.91 or newer.
 
 ```toml
 [dependencies]
-okxweb3-app-payment-router-axum = "0.4"
+okxweb3-app-payment-router-axum = "0.4.1"
 ```
 
 ```rust
@@ -30,6 +30,14 @@ use payment_router_axum::PaymentRouterLayer;
 ```
 
 `okxweb3-app-mpp`, `okxweb3-app-x402-axum`, `okxweb3-app-x402-core`, and `mpp` are pulled in transitively.
+
+### Upgrading to 0.4.1
+
+Update `okxweb3-app-payment-router-axum` and any direct x402 core or axum
+dependencies to at least 0.4.1, then refresh the application lockfile. MPP 0.3 and
+EVM 0.4 remain compatible. Public API signatures and the minimum Rust version
+are unchanged. Applications with custom protocol routing or MPP session handlers
+should validate those integrations before rollout.
 
 ### Upgrading from 0.3
 

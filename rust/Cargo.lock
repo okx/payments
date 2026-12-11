@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "okxweb3-app-payment-router-axum"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "alloy-signer-local",
  "async-trait",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "okxweb3-app-x402-axum"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "alloy-primitives",
  "axum",
@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "okxweb3-app-x402-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "base64",

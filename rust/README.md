@@ -25,7 +25,7 @@ x402 protocol:
 
 ```toml
 [dependencies]
-okxweb3-app-x402-axum = "0.4"
+okxweb3-app-x402-axum = "0.4.1"
 ```
 
 **Only MPP** — OKX merchants integrating the Machine Payments Protocol
@@ -42,10 +42,14 @@ backend:
 
 ```toml
 [dependencies]
-okxweb3-app-payment-router-axum = "0.4"
+okxweb3-app-payment-router-axum = "0.4.1"
 ```
 
 See each crate's own README for usage examples.
+For the 0.4.1 maintenance release, update any direct x402 core or axum dependencies
+to at least 0.4.1 and refresh the application lockfile. MPP 0.3 and EVM 0.4 remain
+compatible. See the [x402 upgrade notes](x402/x402-axum/README.md#upgrading-to-041)
+and [router upgrade notes](payment-router-axum/README.md#upgrading-to-041).
 MPP 0.3 and payment-router-axum 0.4 require Rust 1.91 or newer. For existing
 integrations, read the [MPP migration notes](mpp/README.md#route-amount-and-currency-verification-migration)
 and [router upgrade notes](payment-router-axum/README.md#upgrading-from-03).
