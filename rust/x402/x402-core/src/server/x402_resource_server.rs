@@ -324,6 +324,25 @@ impl X402ResourceServer {
                     raw_amount,
                     payment_requirements,
                 )?;
+                if payment_requirements.scheme == "upto" {
+                    // Compare decimal integers without restricting EVM amounts
+                    // to u128 or losing precision through floating point.
+                    let canonical = |amount: &str| -> Result<String, X402Error> {
+                        if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(X402Error::PriceParse(
+                                "invalid upto settlement amount".into(),
+                            ));
+                        }
+                        Ok(amount.trim_start_matches('0').to_string())
+                    };
+                    let actual = canonical(&resolved)?;
+                    let cap = canonical(&payment_requirements.amount)?;
+                    if (actual.len(), actual.as_str()) > (cap.len(), cap.as_str()) {
+                        return Err(X402Error::PriceParse(
+                            "upto settlement amount exceeds authorized cap".into(),
+                        ));
+                    }
+                }
                 let mut reqs = payment_requirements.clone();
                 reqs.amount = resolved;
                 reqs

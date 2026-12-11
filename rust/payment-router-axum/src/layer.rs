@@ -180,7 +180,11 @@ async fn dispatch(
     let matched = detector::detect(&state.adapters, &parts);
 
     match matched {
-        Some(i) => {
+        Some(i)
+            if route_cfg
+                .adapter_configs
+                .contains_key(state.adapters[i].name()) =>
+        {
             // Let the matched adapter pin its per-route cfg into request
             // extensions BEFORE we forward — this is how an adapter whose
             // inner middleware would otherwise re-do path matching (e.g.
@@ -216,8 +220,10 @@ async fn dispatch(
                 }
             }
         }
-        None => {
-            // No adapter claimed → merge 402.
+        _ => {
+            // Unclaimed or unconfigured protocol → challenge only with the
+            // matched route's enabled adapters. Do not enter a protocol's
+            // native middleware, where an unknown route may pass through.
             let merged = merger::merge_challenges(
                 &state.adapters,
                 &parts,
@@ -302,6 +308,10 @@ mod tests {
     }
 
     fn build() -> PaymentRouterService {
+        build_with_config(cfg_both())
+    }
+
+    fn build_with_config(route_cfg: UnifiedRouteConfig) -> PaymentRouterService {
         let mpp: Arc<dyn ProtocolAdapter> = Arc::new(ClaimingAdapter {
             name: "mpp".into(),
             priority: 10,
@@ -313,7 +323,7 @@ mod tests {
             claim_if_header_present: "x-payment",
         });
         let layer = PaymentRouterLayer::new(PaymentRouterConfig {
-            routes: vec![("GET /photos".into(), cfg_both())],
+            routes: vec![("GET /photos".into(), route_cfg)],
             protocols: vec![mpp, x402],
             on_error: None,
         })
@@ -328,6 +338,65 @@ mod tests {
             )
         });
         layer.layer(inner)
+    }
+
+    #[tokio::test]
+    async fn unconfigured_protocol_returns_only_configured_challenge() {
+        for (configured, header, expected_challenge) in [
+            ("mpp", "x-payment", "Payment realm=\"test\""),
+            ("x402", "authorization", "x402 realm=\"test\""),
+        ] {
+            let route = UnifiedRouteConfig::builder()
+                .adapter(configured, DummyCfg)
+                .build();
+            let resp = build_with_config(route)
+                .oneshot(
+                    Request::builder()
+                        .uri("/photos")
+                        .header(header, "unconfigured protocol")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+            assert!(!resp.headers().contains_key("x-handled-by"));
+            let challenges: Vec<_> = resp
+                .headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(challenges, vec![expected_challenge]);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_ne!(&body[..], b"inner-response");
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_priority_winner_does_not_fall_back_to_another_protocol() {
+        let route = UnifiedRouteConfig::builder()
+            .adapter("x402", DummyCfg)
+            .build();
+        let resp = build_with_config(route)
+            .oneshot(
+                Request::builder()
+                    .uri("/photos")
+                    .header("authorization", "Payment abc")
+                    .header("x-payment", "abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(!resp.headers().contains_key("x-handled-by"));
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE).unwrap(),
+            "x402 realm=\"test\""
+        );
     }
 
     #[tokio::test]

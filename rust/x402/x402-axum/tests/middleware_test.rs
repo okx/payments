@@ -92,8 +92,11 @@ fn test_payment_payload() -> PaymentPayload {
             asset: "0x779ded0c9e1022225f8e0630b35a9b54be713736".into(),
             amount: "1000".into(),
             pay_to: "0xSeller".into(),
-            max_timeout_seconds: 60,
-            extra: HashMap::new(),
+            max_timeout_seconds: 300,
+            extra: HashMap::from([
+                ("name".into(), json!("USD\u{20AE}0")),
+                ("version".into(), json!("1")),
+            ]),
         },
         payload: {
             let mut m = HashMap::new();

@@ -21,12 +21,18 @@ Published as `okxweb3-app-x402-core`; `use` path is `x402_core::*`.
 
 ```toml
 [dependencies]
-okxweb3-app-x402-core = "0.4"
+okxweb3-app-x402-core = "0.4.1"
 ```
 
 ```rust
 use x402_core::server::X402ResourceServer;
 ```
+
+## Upgrading to 0.4.1
+
+Update the dependency to at least 0.4.1 and refresh the application lockfile.
+Public API signatures and the minimum Rust version are unchanged. Applications
+with custom settlement integrations should validate those flows before rollout.
 
 ## What's inside
 

@@ -689,35 +689,36 @@ fn is_zero_bytes32(s: &str) -> bool {
     t.is_empty() || t.chars().all(|c| c == '0')
 }
 
+/// Downgrades advertise no upfront payment. This recognizes the signed terms'
+/// shape only; authorization and the transition itself are checked on settlement.
+pub(crate) fn is_period_end_change(payload: &PaymentPayload) -> bool {
+    is_subscription_scheme(&payload.accepted.scheme)
+        && unpack_subscription_payload(payload).is_ok_and(|inner| {
+            !is_zero_bytes32(&inner.terms.change_from_sub_id)
+                && inner.terms.change_effective_at == change_effective_at::PERIOD_END
+                && inner.terms.initial_charge_periods == 0
+                && inner.terms.initial_charge_amount == "0"
+        })
+}
+
 /// Bind the buyer-signed terms to an advertised plan on the route: the facilitator
 /// verifies the signature but can't see the offer, so a buyer could otherwise sign
 /// cheaper/mismatched economics for a plan the route gates by `planId` alone. Match
-/// the offer plan by `planId`, then check merchant + per-period economics + token +
-/// initial charge (fields an honest buyer copies verbatim). `offer_asset` is the
-/// advertised token (`PaymentRequirements.asset`); empty = seller didn't advertise
-/// one, so the token check is skipped. `startAt` is intentionally NOT compared (an
-/// unset offer lets the contract resolve `0` → block.timestamp).
+/// the selected option's plan, merchant, economics, token and initial charge.
+/// The option comes from the server, including its resolved asset and metadata.
+/// `startAt` handling is unchanged; the contract resolves `0` → block.timestamp.
 fn verify_terms_match_offer(
     terms: &SubscriptionTerms,
-    offer_accepts: &[AcceptConfig],
-    offer_asset: &str,
+    accept: &x402_core::types::PaymentRequirements,
 ) -> Result<(), String> {
-    let accept = offer_accepts
-        .iter()
-        .filter(|a| is_subscription_scheme(&a.scheme))
-        .find(|a| {
-            a.extra
-                .as_ref()
-                .and_then(|e| e.get("plan"))
-                .and_then(|p| p.get("id"))
-                .and_then(|v| v.as_str())
-                == Some(terms.plan_id.as_str())
-        })
-        .ok_or_else(|| format!("planId `{}` is not offered on this route", terms.plan_id))?;
-    let extra = accept
-        .extra
-        .as_ref()
-        .ok_or("offered plan has no extra to bind against")?;
+    // All terms must bind to the same canonical option selected by middleware.
+    let extra = &accept.extra;
+    if !is_subscription_scheme(&accept.scheme)
+        || extra.get("plan").and_then(|p| p.get("id")).and_then(|v| v.as_str())
+            != Some(terms.plan_id.as_str())
+    {
+        return Err(format!("planId `{}` is not offered on this route", terms.plan_id));
+    }
 
     if !accept.pay_to.eq_ignore_ascii_case(&terms.merchant) {
         return Err(format!(
@@ -754,13 +755,13 @@ fn verify_terms_match_offer(
 
     // Token: bind to the advertised asset. The contract does NOT pin the token
     // (it's a signed `terms` field), so a buyer could otherwise pay the merchant
-    // in a worthless token. Empty `offer_asset` = seller advertised none → skip.
+    // in a worthless token. The selected server option must have an asset.
     // On a change the contract locks the token to the original sub
     // (`TokenChanged`); this primarily guards the create path.
-    if !offer_asset.is_empty() && !offer_asset.eq_ignore_ascii_case(&terms.token) {
+    if accept.asset.is_empty() || !accept.asset.eq_ignore_ascii_case(&terms.token) {
         return Err(format!(
             "terms.token {} does not match offer asset {}",
-            terms.token, offer_asset
+            terms.token, accept.asset
         ));
     }
 
@@ -801,16 +802,15 @@ pub(crate) struct VerifiedSubscription {
 }
 
 /// Verify phase (local, no network): unpack the buyer's `PAYMENT-SIGNATURE`
-/// payload and bind the signed terms to an advertised plan (`offer_accepts` +
-/// `offer_asset`). Fails fast before any facilitator round-trip.
+/// payload and bind the signed terms to the selected server requirement.
+/// Fails fast before any facilitator round-trip.
 pub(crate) fn verify_subscription(
     payment_payload: &PaymentPayload,
-    offer_accepts: &[AcceptConfig],
-    offer_asset: &str,
+    requirements: &x402_core::types::PaymentRequirements,
 ) -> Result<VerifiedSubscription, String> {
     let inner = unpack_subscription_payload(payment_payload)
         .map_err(|e| format!("invalid subscription payload: {e}"))?;
-    verify_terms_match_offer(&inner.terms, offer_accepts, offer_asset)
+    verify_terms_match_offer(&inner.terms, requirements)
         .map_err(|e| format!("subscription terms do not match the offer: {e}"))?;
     Ok(VerifiedSubscription { inner })
 }
@@ -1140,6 +1140,19 @@ mod tests {
         }
     }
 
+    fn offer_requirement() -> x402_core::types::PaymentRequirements {
+        let accept = offer_accept();
+        x402_core::types::PaymentRequirements {
+            scheme: accept.scheme,
+            network: accept.network,
+            asset: "0xt".into(),
+            amount: "20000".into(),
+            pay_to: accept.pay_to,
+            max_timeout_seconds: 300,
+            extra: accept.extra.unwrap(),
+        }
+    }
+
     fn terms(plan_id: &str, tier: u8, amount: &str, merchant: &str) -> SubscriptionTerms {
         serde_json::from_value(json!({
             "payer": "0xp", "merchant": merchant, "facilitator": "0xf", "token": "0xt",
@@ -1154,27 +1167,28 @@ mod tests {
 
     #[test]
     fn verify_terms_match_offer_accepts_and_rejects() {
-        let accepts = vec![offer_accept()];
-        let asset = "0xt"; // matches the token in `terms(..)`
+        let mut requirement = offer_requirement();
         // Honest terms copied from the offer → OK.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &accepts, asset).is_ok());
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &requirement).is_ok());
         // Tampered per-period amount (underpay) → rejected.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "1", "0xMerchant"), &accepts, asset).is_err());
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "1", "0xMerchant"), &requirement).is_err());
         // Wrong merchant (funds redirect) → rejected.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xEvil"), &accepts, asset).is_err());
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xEvil"), &requirement).is_err());
         // planId not offered on this route → rejected.
-        assert!(verify_terms_match_offer(&terms("enterprise", 2, "20000", "0xMerchant"), &accepts, asset).is_err());
+        assert!(verify_terms_match_offer(&terms("enterprise", 2, "20000", "0xMerchant"), &requirement).is_err());
         // Tampered tier → rejected.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 3, "20000", "0xMerchant"), &accepts, asset).is_err());
-        // Worthless-token substitution (advertised asset != terms.token) → rejected.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &accepts, "0xOtherToken").is_err());
-        // Empty advertised asset → token check skipped, still OK.
-        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &accepts, "").is_ok());
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 3, "20000", "0xMerchant"), &requirement).is_err());
+        // The selected server asset is authoritative.
+        requirement.asset = "0xOtherToken".into();
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &requirement).is_err());
+        // A missing server asset must not silently disable binding.
+        requirement.asset.clear();
+        assert!(verify_terms_match_offer(&terms("pro_monthly", 2, "20000", "0xMerchant"), &requirement).is_err());
     }
 
     #[test]
     fn verify_terms_binds_initial_charge_on_create() {
-        let accepts = vec![offer_accept()]; // offer: initialCharge 1 / "20000"
+        let requirement = offer_requirement(); // offer: initialCharge 1 / "20000"
         // Create with a tampered (zeroed) initial charge but honest per-period
         // amount → rejected (buyer would skip the advertised upfront charge).
         let tampered: SubscriptionTerms = serde_json::from_value(json!({
@@ -1185,13 +1199,13 @@ mod tests {
             "planId": "pro_monthly", "planTier": 2, "changeFromSubId": "0x00",
             "changeEffectiveAt": 0, "periodMode": 0
         })).unwrap();
-        assert!(verify_terms_match_offer(&tampered, &accepts, "0xt").is_err());
+        assert!(verify_terms_match_offer(&tampered, &requirement).is_err());
 
         // Same tampered initial charge but on a CHANGE (non-zero changeFromSubId)
         // → not bound (contract governs the upfront charge), so it passes here.
         let mut on_change = tampered.clone();
         on_change.change_from_sub_id = "0xabc".into();
-        assert!(verify_terms_match_offer(&on_change, &accepts, "0xt").is_ok());
+        assert!(verify_terms_match_offer(&on_change, &requirement).is_ok());
     }
 
     #[test]

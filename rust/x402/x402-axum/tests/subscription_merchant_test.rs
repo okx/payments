@@ -27,6 +27,156 @@ use x402_axum::{
 };
 use x402_core::{http::OkxHttpFacilitatorClient, server::X402ResourceServer};
 
+#[tokio::test]
+async fn change_quotes_can_be_paid_for_both_upgrades_and_downgrades() {
+    use x402_core::{
+        http::{
+            decode_payment_required_header, encode_payment_signature_header, SubscriptionOperation,
+        },
+        types::PaymentPayload,
+    };
+    use x402_evm::PermitSubscriptionScheme;
+
+    for (from_tier, to_tier) in [(1, 2), (2, 1)] {
+        for retain_access_header in [false, true] {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let (proof, payer) = signed_proof(now);
+            let mock = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/api/v6/pay/x402/supported"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "kinds":[{"x402Version":2,"scheme":"period","network":"eip155:196",
+                    "extra":{"facilitatorAddress":MERCHANT_A,"subscriptionContract":MERCHANT_A,"permit2Contract":MERCHANT_B}}],
+                "extensions":[],"signers":{}
+            }))).mount(&mock).await;
+            Mock::given(method("GET"))
+                .and(path("/api/v6/pay/x402/subscriptions/detail"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "subId":SUB_ID,"payer":payer,"merchant":MERCHANT_A,"state":1,
+                    "planId":format!("plan_{from_tier}"),"planTier":from_tier,
+                    "periodSec":3600,"startAt":now-10,"elapsedPeriods":1,"lastChargedPeriod":1
+                })))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/v6/pay/x402/subscriptions/change"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "newSubId":"0xfixture","state":if from_tier > to_tier {0} else {1}
+                })))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            let client = || OkxHttpFacilitatorClient::with_url(&mock.uri(), "", "", "").unwrap();
+            let mut server = X402ResourceServer::new(client())
+                .register("eip155:196", PermitSubscriptionScheme::new());
+            server.initialize().await.unwrap();
+            let accepts = [1, 2]
+                .into_iter()
+                .map(|tier| AcceptConfig {
+                    scheme: "period".into(),
+                    price: "$0.001".into(),
+                    network: "eip155:196".into(),
+                    pay_to: MERCHANT_A.into(),
+                    max_timeout_seconds: Some(300),
+                    extra: Some(HashMap::from([
+                        (
+                            "plan".into(),
+                            json!({"id":format!("plan_{tier}"),"tier":tier}),
+                        ),
+                        ("amountPerPeriod".into(), json!("1000")),
+                        ("periodSec".into(), json!(3600)),
+                        ("maxPeriods".into(), json!(12)),
+                        (
+                            "initialCharge".into(),
+                            json!({"periodCount":1,"totalAmount":"1000"}),
+                        ),
+                    ])),
+                })
+                .collect();
+            let layer = PaymentMiddlewareBuilder::new(
+                HashMap::from([(
+                    "GET /change".into(),
+                    RoutePaymentConfig {
+                        accepts,
+                        operation: Some(SubscriptionOperation::Change),
+                        ..Default::default()
+                    },
+                )]),
+                server,
+            )
+            .subscription(SubscriptionSupport::new(Arc::new(client()), 300))
+            .build();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let handler_hits = hits.clone();
+            let app = Router::new()
+                .route(
+                    "/change",
+                    get(move || {
+                        let hits = handler_hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            "changed"
+                        }
+                    }),
+                )
+                .layer(layer);
+            let quote = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/change")
+                        .header("APP-Access", &proof)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(quote.status(), StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            let mut offers = decode_payment_required_header(
+                quote.headers()["payment-required"].to_str().unwrap(),
+            )
+            .unwrap()
+            .accepts;
+            assert_eq!(offers.len(), 1);
+            let accepted = offers.remove(0);
+            assert_eq!(accepted.extra["plan"]["tier"], to_tier);
+            let downgrade = from_tier > to_tier;
+            assert_eq!(accepted.extra.contains_key("initialCharge"), !downgrade);
+            let payload = PaymentPayload {
+            x402_version:2,resource:None,extensions:None,
+            payload:serde_json::from_value(json!({
+                "permitSingle":{"details":{"token":accepted.asset,"amount":"12000","expiration":9999999999u64,"nonce":0},"spender":MERCHANT_A,"sigDeadline":"9999999999"},
+                "permitSingleSignature":"fixture","termsSignature":"fixture",
+                "terms":{"payer":payer,"merchant":MERCHANT_A,"facilitator":MERCHANT_A,"token":accepted.asset,
+                    "amountPerPeriod":"1000","periodSec":3600,"maxPeriods":12,"startAt":0,
+                    "initialChargePeriods":if downgrade {0} else {1},"initialChargeAmount":if downgrade {"0"} else {"1000"},
+                    "termsDeadline":9999999999u64,"permitHash":"0x00","salt":"0x00",
+                    "planId":format!("plan_{to_tier}"),"planTier":to_tier,
+                    "changeFromSubId":SUB_ID,"changeEffectiveAt":if downgrade {2} else {1},"periodMode":0}
+            })).unwrap(),accepted,
+        };
+            let mut retry = Request::builder().uri("/change").header(
+                "payment-signature",
+                encode_payment_signature_header(&payload).unwrap(),
+            );
+            if retain_access_header {
+                retry = retry.header("APP-Access", proof);
+            }
+            let paid = app
+                .oneshot(retry.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(paid.status(), StatusCode::OK, "{from_tier} -> {to_tier}");
+            assert!(paid.headers().contains_key("payment-response"));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
 const SUB_ID: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const MERCHANT_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MERCHANT_B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

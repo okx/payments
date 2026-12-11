@@ -1,6 +1,6 @@
 [package]
 name = "okxweb3-app-payment-router-axum"
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/okx/payments/tree/master/rust/payment-router-axum"
@@ -22,8 +22,8 @@ mpp = { version = "0.10", features = ["server", "evm", "tower", "axum"] }
 mpp-evm = { package = "okxweb3-app-mpp", version = "0.3", path = "../mpp" }
 
 # x402 SDKs (native PaymentMiddleware + X402ResourceServer per-call API)
-x402-axum = { package = "okxweb3-app-x402-axum", version = "0.4", path = "../x402/x402-axum" }
-x402-core = { package = "okxweb3-app-x402-core", version = "0.4", path = "../x402/x402-core" }
+x402-axum = { package = "okxweb3-app-x402-axum", version = "0.4.1", path = "../x402/x402-axum" }
+x402-core = { package = "okxweb3-app-x402-core", version = "0.4.1", path = "../x402/x402-core" }
 
 # Tower / axum / http
 axum = { workspace = true }

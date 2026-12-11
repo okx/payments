@@ -28,6 +28,15 @@ use x402_evm::subscription::{
     PermitSubscriptionScheme, SubscriptionPlan, DEFAULT_ACCESS_PROOF_WINDOW_SECS,
 };
 
+// Stable bytes32 identifiers (UTF-8 labels right-padded with zero bytes).
+// Human-readable names belong in SubscriptionPlan::name, not the wire planId.
+const BASIC_PLAN_ID: &str =
+    "0x62617369635f6d6f6e74686c7900000000000000000000000000000000000000";
+const PRO_MONTHLY_PLAN_ID: &str =
+    "0x70726f5f6d6f6e74686c79000000000000000000000000000000000000000000";
+const PRO_YEARLY_PLAN_ID: &str =
+    "0x70726f5f796561726c7900000000000000000000000000000000000000000000";
+
 /// Current Unix time in seconds.
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -120,7 +129,7 @@ async fn main() {
     //    multiple plans (a menu); a subscription is admitted only if its planId
     //    is among the route's accepted plan ids.
     let basic = SubscriptionPlan {
-        id: "basic_monthly".into(),
+        id: BASIC_PLAN_ID.into(),
         tier: 1,
         network: "eip155:196".into(),
         pay_to: pay_to.clone(),
@@ -137,7 +146,7 @@ async fn main() {
         features: Some(vec!["api_basic".into()]),
     };
     let pro = SubscriptionPlan {
-        id: "pro_monthly".into(),
+        id: PRO_MONTHLY_PLAN_ID.into(),
         tier: 2,
         price: "$0.02".into(),
         amount_per_period: "20000".into(),
@@ -150,7 +159,7 @@ async fn main() {
     // all 12 periods). Tiers must be unique across plans — change-plan derives
     // direction from tier and the contract rejects a same-tier change.
     let pro_yearly = SubscriptionPlan {
-        id: "pro_yearly".into(),
+        id: PRO_YEARLY_PLAN_ID.into(),
         tier: 3,
         price: "$0.192".into(),
         amount_per_period: "16000".into(),
@@ -290,8 +299,8 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:4022").await.unwrap();
     println!("Subscription server listening at http://localhost:4022");
-    println!("  basic:       curl http://localhost:4022/weather            (→ 402, accepts: basic_monthly only)");
-    println!("  premium:     curl http://localhost:4022/premium            (→ 402, accepts: pro_monthly / pro_yearly — basic sub is gated out with 402)");
+    println!("  basic:       curl http://localhost:4022/weather            (→ 402, Basic Monthly only)");
+    println!("  premium:     curl http://localhost:4022/premium            (→ 402, Pro Monthly / Pro Yearly)");
     println!("  change:      curl -H 'APP-Access: <proof>' http://localhost:4022/subscription/change  (→ 402 with changeFrom per plan)");
     println!("  cancel:          POST http://localhost:4022/subscription/cancel          (body = signed CancelAuth)");
     println!("  cancel-pending:  POST http://localhost:4022/subscription/cancel-pending");
@@ -328,4 +337,44 @@ async fn weather_handler() -> Json<Value> {
 /// header the middleware adds; this body is just a confirmation.
 async fn change_handler() -> Json<Value> {
     Json(json!({ "result": "subscription plan changed" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x402_core::subscription::{to_create_request, SubscriptionPayloadInner};
+
+    #[test]
+    fn demo_plan_ids_are_bytes32_and_preserved_through_settlement_encoding() {
+        let ids = [BASIC_PLAN_ID, PRO_MONTHLY_PLAN_ID, PRO_YEARLY_PLAN_ID];
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        for id in ids {
+            let hex = id.strip_prefix("0x").unwrap();
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            let plan = SubscriptionPlan {
+                id: id.into(), tier: 1, network: "eip155:196".into(),
+                pay_to: "0x1111111111111111111111111111111111111111".into(),
+                price: "$0.005".into(), amount_per_period: "5000".into(),
+                period_sec: 2_592_000, period_mode: 0, max_periods: 12,
+                start_at: 0, initial_charge_periods: 1,
+                initial_charge_amount: "5000".into(), max_timeout_seconds: Some(600),
+                name: Some("Display name".into()), features: None,
+            };
+            let extra = plan.to_accept_config().extra.unwrap();
+            assert_eq!(extra["plan"]["id"], id);
+            assert_eq!(extra["plan"]["name"], "Display name");
+            let inner: SubscriptionPayloadInner = serde_json::from_value(json!({
+                "permitSingle":{"details":{"token":plan.pay_to,"amount":"60000","expiration":9999999999u64,"nonce":0},"spender":plan.pay_to,"sigDeadline":"9999999999"},
+                "permitSingleSignature":"fixture", "termsSignature":"fixture",
+                "terms":{"payer":plan.pay_to,"merchant":plan.pay_to,"facilitator":plan.pay_to,"token":plan.pay_to,
+                    "amountPerPeriod":"5000","periodSec":2592000,"maxPeriods":12,"startAt":0,
+                    "initialChargePeriods":1,"initialChargeAmount":"5000","termsDeadline":9999999999u64,
+                    "permitHash":"0x00","salt":"0x00","planId":extra["plan"]["id"],"planTier":1,
+                    "changeFromSubId":"0x00","changeEffectiveAt":0,"periodMode":0}
+            })).unwrap();
+            let body = serde_json::to_value(to_create_request(196, inner, true)).unwrap();
+            assert_eq!(body["terms"]["planId"], id);
+        }
+    }
 }

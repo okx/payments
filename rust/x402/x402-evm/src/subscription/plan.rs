@@ -19,7 +19,8 @@ use super::server_scheme::SUBSCRIPTION_SCHEME;
 /// (e.g. `"$5"`) parsed by the scheme into `PaymentRequirements.amount`.
 #[derive(Debug, Clone)]
 pub struct SubscriptionPlan {
-    /// Business plan id (e.g. `"pro_monthly"`).
+    /// Wire plan identifier, passed through unchanged. Use a canonical bytes32
+    /// hex string when required by the facilitator; put display text in `name`.
     pub id: String,
     /// Plan tier (`> 0`); higher = more access.
     pub tier: u8,

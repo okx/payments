@@ -7,12 +7,12 @@
 //!
 //! On request:
 //! 1. Parse `Authorization: Payment <b64>` header.
-//! 2. Peek `credential.challenge.intent` to dispatch:
+//! 2. Require the credential intent to match the route, then dispatch:
 //!    - `"charge"`  → [`EvmMpp::verify_charge`]
 //!    - `"session"` → [`EvmMpp::verify_session`]
 //!    Both verifiers run HMAC + expiry + SA verify internally.
-//! 3. On success: call `inner` (real axum handler), then append
-//!    `Payment-Receipt` header formatted via upstream `format_receipt`.
+//! 3. On success: return session management responses directly; charge and
+//!    voucher requests call `inner`. Append `Payment-Receipt` in both cases.
 //! 4. On failure / missing: return 402 with `WWW-Authenticate: Payment ...`
 //!    built from upstream `format_www_authenticate`.
 
@@ -241,45 +241,80 @@ impl Service<Request<Body>> for MppVerifyService {
                 }
             };
 
-            // Peek the credential's challenge.intent to choose the verify path.
-            // Charge and session both carry their intent inside the b64
-            // ChallengeEcho; we read it once before re-running the same string
-            // through the dedicated verifier.
-            let (expected_amount, expected_currency) =
-                match req.extensions().get::<MppRouteConfig>() {
-                    Some(cfg) => (cfg.amount.clone(), cfg.currency.clone()),
-                    None => {
-                        return Ok(error_response(
-                            StatusCode::PAYMENT_REQUIRED,
-                            "missing MPP route payment requirements",
-                        ))
-                    }
-                };
-            let intent_from_credential = intent_from_authorization(&auth);
+            let route = match req.extensions().get::<MppRouteConfig>() {
+                Some(cfg) => cfg.clone(),
+                None => {
+                    return Ok(error_response(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "missing MPP route payment requirements",
+                    ))
+                }
+            };
+            let expected_intent = match resolve_intent(&route.intent) {
+                Ok(Intent::Charge) => "charge",
+                Ok(Intent::Session) => "session",
+                Err(e) => return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e)),
+            };
+            let credential = match mpp::protocol::core::parse_authorization(&auth) {
+                Ok(credential) => credential,
+                Err(e) => return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e.to_string())),
+            };
+            if credential.challenge.intent.to_string() != expected_intent {
+                return Ok(error_response(
+                    StatusCode::PAYMENT_REQUIRED,
+                    "credential intent does not match current route",
+                ));
+            }
 
-            let receipt = match intent_from_credential.as_deref() {
-                Some("session") => match mpp
-                    .verify_session(&auth, &expected_amount, &expected_currency)
+            let (receipt, management_response) = if expected_intent == "session" {
+                let result = match mpp
+                    .verify_session(&auth, &route.amount, &route.currency)
                     .await
                 {
-                    Ok(result) => result.receipt,
-                    Err(e) => {
-                        return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e));
-                    }
-                },
-                // Default to charge for "charge" or missing/unknown intent.
-                _ => match mpp
-                    .verify_charge(&auth, &expected_amount, &expected_currency)
+                    Ok(result) => result,
+                    Err(e) => return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e)),
+                };
+                let management = matches!(
+                    credential.payload.get("action").and_then(|v| v.as_str()),
+                    Some("open" | "topUp" | "close")
+                );
+                if management && result.management_response.is_none() {
+                    return Ok(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "missing session management response",
+                    ));
+                }
+                // Voucher responses also carry accounting metadata. Only
+                // management actions short-circuit the paid business handler.
+                (
+                    result.receipt,
+                    if management {
+                        result.management_response
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                match mpp
+                    .verify_charge(&auth, &route.amount, &route.currency)
                     .await
                 {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e));
-                    }
-                },
+                    Ok(receipt) => (receipt, None),
+                    Err(e) => return Ok(error_response(StatusCode::PAYMENT_REQUIRED, &e)),
+                }
             };
 
-            let mut resp = inner.oneshot(req).await?;
+            let mut resp = if let Some(body) = management_response {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&body).expect("JSON value serializes"),
+                    ))
+                    .expect("static management response")
+            } else {
+                inner.oneshot(req).await?
+            };
             match format_receipt(&receipt) {
                 Ok(header_str) => match HeaderValue::from_str(&header_str) {
                     Ok(hv) => {
@@ -294,15 +329,6 @@ impl Service<Request<Body>> for MppVerifyService {
             Ok(resp)
         })
     }
-}
-
-/// Pull the `challenge.intent` out of an `Authorization: Payment <b64>`
-/// header without doing full HMAC verification. The chosen verify path
-/// (`mpp.verify_charge` / `mpp.verify_session`) re-parses and HMAC-checks;
-/// this is a routing-only peek.
-fn intent_from_authorization(auth: &str) -> Option<String> {
-    let credential = mpp::protocol::core::parse_authorization(auth).ok()?;
-    Some(credential.challenge.intent.to_string())
 }
 
 fn error_response(status: StatusCode, msg: &str) -> Response<Body> {
@@ -356,6 +382,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct StubSa {
         calls: AtomicUsize,
+        allow_top_up: bool,
     }
 
     impl StubSa {
@@ -381,8 +408,17 @@ mod tests {
         }
         async fn session_top_up(
             &self,
-            _: &serde_json::Value,
+            body: &serde_json::Value,
         ) -> Result<SessionReceipt, SaApiError> {
+            if self.allow_top_up {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(serde_json::from_value(serde_json::json!({
+                    "method":"evm", "intent":"session", "status":"success",
+                    "timestamp":"2026-04-01T12:00:00Z", "chainId":196,
+                    "channelId":body["payload"]["channelId"], "reference":"fixture"
+                }))
+                .unwrap());
+            }
             self.unexpected_call("session_top_up")
         }
         async fn session_settle(
@@ -408,6 +444,10 @@ mod tests {
 
     fn fixture_mpp_with_sa(with_session: bool) -> (Arc<EvmMpp>, Arc<StubSa>) {
         let sa = Arc::new(StubSa::default());
+        (fixture_mpp_with_client(with_session, sa.clone()), sa)
+    }
+
+    fn fixture_mpp_with_client(with_session: bool, sa: Arc<StubSa>) -> Arc<EvmMpp> {
         let mut builder = EvmMpp::builder(EvmConfig {
             chain_id: 196,
             recipient: "0x4b22fdbc399bd422b6fefcbce95f76642ea29df1".into(),
@@ -418,11 +458,257 @@ mod tests {
         if with_session {
             builder = builder.with_session(EvmSessionMethod::new(sa.clone()));
         }
-        (Arc::new(builder.build().expect("build EvmMpp")), sa)
+        Arc::new(builder.build().expect("build EvmMpp"))
     }
 
     fn adapter() -> MppAdapter {
         MppAdapter::new(fixture_mpp(false))
+    }
+
+    #[tokio::test]
+    async fn management_short_circuits_but_vouchers_still_bill_and_serve() {
+        use mpp::protocol::core::{format_authorization, PaymentCredential};
+        let sa = Arc::new(StubSa {
+            allow_top_up: true,
+            ..Default::default()
+        });
+        let mpp = fixture_mpp_with_client(true, sa.clone());
+        let store = mpp.session_method().unwrap().store();
+        let currency = "0x74b7F16337b8972027F6196A17a631aC6dE26d22";
+        let channel_id = format!("0x{}", "ab".repeat(32));
+        let account = mpp.config().recipient.parse().unwrap();
+        // An already-accepted voucher isolates HTTP dispatch/accounting from
+        // cryptographic verification, which is tested in mpp-evm's own suite.
+        store
+            .put(mpp_evm::ChannelRecord {
+                channel_id: channel_id.clone(),
+                chain_id: 196,
+                escrow_contract: mpp_evm::DEFAULT_ESCROW_CONTRACT.parse().unwrap(),
+                payer: account,
+                payee: account,
+                authorized_signer: account,
+                deposit: 1000,
+                highest_voucher_amount: 1000,
+                highest_voucher_signature: Some(vec![1u8; 65].into()),
+                min_voucher_delta: None,
+                spent: 0,
+                units: 0,
+            })
+            .await;
+        let challenge = mpp
+            .session_challenge(SessionRouteParams {
+                amount: "100",
+                currency,
+                description: None,
+                external_id: None,
+                unit_type: None,
+                suggested_deposit: None,
+                splits: None,
+            })
+            .unwrap();
+        let auth = |payload| {
+            format_authorization(&PaymentCredential::new(challenge.to_echo(), payload)).unwrap()
+        };
+        let mut routes = Vec::new();
+        for (path, intent) in [("/session", "session"), ("/charge", "charge")] {
+            routes.push((
+                format!("POST {path}"),
+                crate::UnifiedRouteConfig::builder()
+                    .adapter(
+                        "mpp",
+                        MppRouteConfig {
+                            intent: intent.into(),
+                            amount: "100".into(),
+                            currency: currency.into(),
+                            ..Default::default()
+                        },
+                    )
+                    .build(),
+            ));
+        }
+        let layer = crate::PaymentRouterLayer::new(crate::PaymentRouterConfig {
+            routes,
+            protocols: vec![Arc::new(MppAdapter::new(mpp))],
+            on_error: None,
+        })
+        .unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let handler = axum::routing::post(move || {
+            let hits = handler_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "business"
+            }
+        });
+        let app = axum::Router::new()
+            .route("/session", handler.clone())
+            .route("/charge", handler)
+            .layer(layer);
+        let request = |path: &str, auth: String| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let topup = auth(
+            serde_json::json!({"action":"topUp","channelId":channel_id,"additionalDeposit":"100"}),
+        );
+        let mut forged = mpp::protocol::core::parse_authorization(&topup).unwrap();
+        forged.challenge.id.push('x');
+        let response = app
+            .clone()
+            .oneshot(request("/session", format_authorization(&forged).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(sa.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get(&channel_id).await.unwrap().deposit, 1000);
+
+        let response = app
+            .clone()
+            .oneshot(request("/session", topup))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(PAYMENT_RECEIPT_HEADER));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["action"],
+            "topUp"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let channel = store.get(&channel_id).await.unwrap();
+        assert_eq!(
+            (channel.deposit, channel.spent, channel.units),
+            (1100, 0, 0)
+        );
+
+        let voucher = auth(
+            serde_json::json!({"action":"voucher","channelId":channel_id,
+            "cumulativeAmount":"1000","signature":format!("0x{}","01".repeat(65))}),
+        );
+        let response = app
+            .clone()
+            .oneshot(request("/session", voucher.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(PAYMENT_RECEIPT_HEADER));
+        assert_eq!(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()[..],
+            b"business"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let channel = store.get(&channel_id).await.unwrap();
+        assert_eq!((channel.spent, channel.units), (100, 1));
+
+        let response = app.oneshot(request("/charge", voucher)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get(&channel_id).await.unwrap(), channel);
+        assert_eq!(sa.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn x402_headers_cannot_bypass_mpp_only_routes() {
+        use crate::adapters::{X402Adapter, X402RouteConfig};
+        use mpp::protocol::core::parse_www_authenticate;
+        use x402_core::{http::OkxHttpFacilitatorClient, server::X402ResourceServer};
+
+        // These requests must not reach a facilitator or the SA client.
+        let facilitator =
+            OkxHttpFacilitatorClient::with_url("http://127.0.0.1:9", "", "", "").unwrap();
+        let x402 = X402Adapter::new(X402ResourceServer::new(facilitator)).build();
+        let (mpp, sa) = fixture_mpp_with_sa(false);
+        let currency = "0x74b7F16337b8972027F6196A17a631aC6dE26d22";
+        let mpp_route = crate::UnifiedRouteConfig::builder()
+            .adapter(
+                "mpp",
+                MppRouteConfig {
+                    intent: "charge".into(),
+                    amount: "100".into(),
+                    currency: currency.into(),
+                    ..Default::default()
+                },
+            )
+            .build();
+        let layer = crate::PaymentRouterLayer::new(crate::PaymentRouterConfig {
+            routes: vec![
+                ("GET /paid".into(), mpp_route.clone()),
+                ("GET /paid/:id".into(), mpp_route),
+                (
+                    "GET /x402-only".into(),
+                    crate::UnifiedRouteConfig::builder()
+                        .adapter("x402", X402RouteConfig::default())
+                        .build(),
+                ),
+            ],
+            protocols: vec![Arc::new(MppAdapter::new(mpp)), Arc::new(x402)],
+            on_error: None,
+        })
+        .unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let paid = axum::routing::get(move || {
+            let hits = handler_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "paid business response"
+            }
+        });
+        let app = axum::Router::new()
+            .route("/paid", paid.clone())
+            .route("/paid/{id}", paid)
+            .route("/health", axum::routing::get(|| async { "healthy" }))
+            .layer(layer);
+
+        for path in ["/paid", "/paid/42"] {
+            for payment_header in ["x-payment", "payment-signature"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(payment_header, "invalid")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+                assert!(!response.headers().contains_key("payment-required"));
+                let challenge = parse_www_authenticate(
+                    response.headers()[header::WWW_AUTHENTICATE]
+                        .to_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(challenge.intent.to_string(), "charge");
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+                assert_eq!(sa.calls.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        let free_response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("x-payment", "invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_response.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     /// Real loopback HTTP requests through PaymentRouterLayer and EvmMpp.
